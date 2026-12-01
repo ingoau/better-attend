@@ -400,15 +400,32 @@ class ParticipantDetailViewModel(
             NfcAvailability.Disabled -> { _state.update { it.copy(nfc = NfcWriteState.Disabled) }; return }
             NfcAvailability.Ready -> Unit
         }
-        // Only write a token Attend already issued; never mint one from here (no nfc_badge/ensure).
-        val p = _state.value.participant
-        val token = p?.nfcBadgeToken?.takeIf { it.isNotBlank() }
-        if (token == null) {
-            _state.update { it.copy(nfc = NfcWriteState.Failed(NO_BADGE_TOKEN, retryable = false)) }
-            cue(false)
-            return
+        if (_state.value.nfc == NfcWriteState.Preparing) return
+        _state.update { it.copy(nfc = NfcWriteState.Preparing) }
+        viewModelScope.launch {
+            // Only write a token Attend already issued; never mint one from here (no nfc_badge/ensure).
+            // Re-read the profile first so a token reset elsewhere never ends up on the tag.
+            val p = try {
+                c.participants.detail(eventId, participantEventId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                setNfcIfPreparing(NfcWriteState.Failed("Couldn't get the badge code from Attend: ${e.friendlyMessage}"))
+                cue(false)
+                return@launch
+            }
+            val token = p.nfcBadgeToken?.takeIf { it.isNotBlank() }
+            if (token == null) {
+                setNfcIfPreparing(NfcWriteState.Failed(NO_BADGE_TOKEN, retryable = false))
+                cue(false)
+                return@launch
+            }
+            setNfcIfPreparing(NfcWriteState.Waiting(token, !p.slackUserId.isNullOrBlank()))
         }
-        _state.update { it.copy(nfc = NfcWriteState.Waiting(token, !p?.slackUserId.isNullOrBlank())) }
+    }
+
+    /** Ignores a late result if the sheet was dismissed while fetching. */
+    private fun setNfcIfPreparing(next: NfcWriteState) {
+        _state.update { if (it.nfc == NfcWriteState.Preparing) it.copy(nfc = next) else it }
     }
 
     /** Called from the NFC binder thread when a tag appears while waiting. */

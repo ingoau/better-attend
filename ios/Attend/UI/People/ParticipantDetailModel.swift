@@ -276,12 +276,24 @@ final class ParticipantDetailModel {
 
     static let noBadgeToken = "No NFC badge token for this person yet. Make sure NFC badges are enabled for this event, then refresh."
 
-    /// Use the token Attend already issued → write + verify on the tag → confirm with Attend.
-    /// Never mints a token from here (no nfc_badge/ensure).
+    /// Re-read the profile → write its existing token + verify on the tag → confirm with Attend.
+    /// Never mints a token from here (no nfc_badge/ensure). Re-reading first means a token reset
+    /// elsewhere (web, another phone) can't end up on the tag from a stale roster copy.
     func writeBadge(_ app: AppModel) async {
         guard BadgeWriter.isAvailable, badge == .idle || badge.isFailure else { return }
-        let p = participant(app)
-        guard let token = p?.nfcBadgeToken?.nonBlank else {
+        badge = .preparing
+        let p: Participant
+        do {
+            p = try await app.participants.detail(eventId, participantEventId: participantEventId)
+            detail = p
+            detailLoaded = true
+        } catch {
+            guard !error.isCancellation else { badge = .idle; return }
+            badge = .failed("Couldn't get the badge code from Attend: \(error.friendlyMessage)", retryable: true)
+            Haptics.reject()
+            return
+        }
+        guard let token = p.nfcBadgeToken?.nonBlank else {
             badge = .failed(Self.noBadgeToken, retryable: false)
             Haptics.reject()
             return
@@ -289,8 +301,8 @@ final class ParticipantDetailModel {
         badge = .writing
         let writer = BadgeWriter(
             token: token,
-            slackUserId: p?.slackUserId,
-            name: p?.name ?? "this person",
+            slackUserId: p.slackUserId,
+            name: p.name,
             confirm: { [weak self] in await self?.confirmBadge(app, token: token) },
             finish: { [weak self] outcome in self?.badgeFinished(outcome) }
         )
