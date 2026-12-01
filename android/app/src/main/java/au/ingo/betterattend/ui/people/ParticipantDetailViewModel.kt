@@ -400,19 +400,32 @@ class ParticipantDetailViewModel(
             NfcAvailability.Disabled -> { _state.update { it.copy(nfc = NfcWriteState.Disabled) }; return }
             NfcAvailability.Ready -> Unit
         }
+        if (_state.value.nfc == NfcWriteState.Preparing) return
+        _state.update { it.copy(nfc = NfcWriteState.Preparing) }
         viewModelScope.launch {
-            _state.update { it.copy(nfc = NfcWriteState.Preparing) }
-            try {
-                val badge = c.api.nfcEnsure(eventId, participantEventId)
-                val slack = _state.value.participant?.slackUserId
-                _state.update { it.copy(nfc = NfcWriteState.Waiting(badge.badgeToken, !slack.isNullOrBlank())) }
+            // Only write a token Attend already issued; never mint one from here (no nfc_badge/ensure).
+            // Re-read the profile first so a token reset elsewhere never ends up on the tag.
+            val p = try {
+                c.participants.detail(eventId, participantEventId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                val msg = if ((e as? ApiException)?.status == 422) e.message ?: "NFC badges are not enabled for this event" else e.friendlyMessage
-                _state.update { it.copy(nfc = NfcWriteState.Failed(msg, retryable = (e as? ApiException)?.status != 422)) }
+                setNfcIfPreparing(NfcWriteState.Failed("Couldn't get the badge code from Attend: ${e.friendlyMessage}"))
                 cue(false)
+                return@launch
             }
+            val token = p.nfcBadgeToken?.takeIf { it.isNotBlank() }
+            if (token == null) {
+                setNfcIfPreparing(NfcWriteState.Failed(NO_BADGE_TOKEN, retryable = false))
+                cue(false)
+                return@launch
+            }
+            setNfcIfPreparing(NfcWriteState.Waiting(token, !p.slackUserId.isNullOrBlank()))
         }
+    }
+
+    /** Ignores a late result if the sheet was dismissed while fetching. */
+    private fun setNfcIfPreparing(next: NfcWriteState) {
+        _state.update { if (it.nfc == NfcWriteState.Preparing) it.copy(nfc = next) else it }
     }
 
     /** Called from the NFC binder thread when a tag appears while waiting. */
@@ -441,7 +454,7 @@ class ParticipantDetailViewModel(
         }
     }
 
-    /** Back to waiting for a tag after a retryable failure (keeps the ensured token). */
+    /** Back to waiting for a tag after a retryable failure (reuses the participant's existing token). */
     fun retryNfc(availability: NfcAvailability) = startNfcWrite(availability)
 
     fun dismissNfc() { _state.update { it.copy(nfc = NfcWriteState.Idle) } }
@@ -463,6 +476,10 @@ class ParticipantDetailViewModel(
                 _state.update { it.copy(busy = null) }
             }
         }
+    }
+
+    companion object {
+        const val NO_BADGE_TOKEN = "No NFC badge token for this person yet. Make sure NFC badges are enabled for this event, then refresh."
     }
 
     class Factory(private val c: AppContainer, private val eventId: String, private val participantEventId: String) : ViewModelProvider.Factory {

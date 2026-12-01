@@ -274,27 +274,35 @@ final class ParticipantDetailModel {
 
     // MARK: NFC badge
 
-    /// ensure (get the token) → write + verify on the tag → confirm with Attend.
+    static let noBadgeToken = "No NFC badge token for this person yet. Make sure NFC badges are enabled for this event, then refresh."
+
+    /// Re-read the profile → write its existing token + verify on the tag → confirm with Attend.
+    /// Never mints a token from here (no nfc_badge/ensure). Re-reading first means a token reset
+    /// elsewhere (web, another phone) can't end up on the tag from a stale roster copy.
     func writeBadge(_ app: AppModel) async {
         guard BadgeWriter.isAvailable, badge == .idle || badge.isFailure else { return }
         badge = .preparing
-        let token: String
+        let p: Participant
         do {
-            token = try await app.api.nfcEnsure(eventId: eventId, participantEventId: participantEventId).badgeToken
+            p = try await app.participants.detail(eventId, participantEventId: participantEventId)
+            detail = p
+            detailLoaded = true
         } catch {
             guard !error.isCancellation else { badge = .idle; return }
-            let api = error as? APIError
-            let message = api?.isUnprocessable == true ? (api?.message.nonBlank ?? "NFC badges aren't enabled for this event.") : error.friendlyMessage
-            badge = .failed(message, retryable: api?.isUnprocessable != true)
+            badge = .failed("Couldn't get the badge code from Attend: \(error.friendlyMessage)", retryable: true)
             Haptics.reject()
             return
         }
-        let p = participant(app)
+        guard let token = p.nfcBadgeToken?.nonBlank else {
+            badge = .failed(Self.noBadgeToken, retryable: false)
+            Haptics.reject()
+            return
+        }
         badge = .writing
         let writer = BadgeWriter(
             token: token,
-            slackUserId: p?.slackUserId,
-            name: p?.name ?? "this person",
+            slackUserId: p.slackUserId,
+            name: p.name,
             confirm: { [weak self] in await self?.confirmBadge(app, token: token) },
             finish: { [weak self] outcome in self?.badgeFinished(outcome) }
         )
